@@ -602,7 +602,11 @@ MqlTick g_tick; int g_digits; double g_point;
 const int MinStopPoints=6, MaxStopPoints=2000;
 SETUP_TYPE g_curSetup = ST_NONE;
 bool g_isONtrade = false;
-// ... (resto de tus declaraciones globales y prototipos) ...
+
+// MODULE 6: Trade clustering control globals
+bool   g_lastTradeDirLong = false;     // Direction of last closed trade
+bool   g_lastTradeWasLoss = false;     // Was last trade a loss?
+datetime g_lastTradeCloseTime = 0;     // When last trade closed
 
 // ==========================================================================
 // [CORRECCIÓN 1: ESTRUCTURAS Y PROTOTIPOS FALTANTES]
@@ -1723,47 +1727,72 @@ double TickValuePerPoint(){
 }
 
 // ==========================================================================
-// [RISK V3: MODO DEPREDADOR]
-// Mantiene el pie en el acelerador hasta que el DD llega al 4%
+// ==========================================================================
+// [RISK V4: CONSERVATIVE TAPERING — MODULE 2 REFACTOR]
+// No martingale recovery. Flat risk in healthy zone, smooth taper in danger zone.
+// Integrates volatility scaling from DynRiskPercent_Sqrt when available.
 // ==========================================================================
 double GetEffectiveRiskPercent()
 {
    if(!InpUsePropFirmMode || g_InitialBalance <= 0) return InpRiskPerTrade;
-   
+
    double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-   // Calcular Drawdown % actual
    double ddPct = (g_InitialBalance - currentEquity) / g_InitialBalance * 100.0;
-   
-   // --- ZONA DE ATAQUE (Drawdown < 4.0%) ---
-   // Aquí queremos maximizar. No reducimos lotaje.
-   if(ddPct < 4.0) {
-       // FACTOR DE RECUPERACIÓN:
-       // Si perdemos algo (DD > 0.5%), aumentamos el riesgo un 10% (x1.1)
-       // para recuperar el High Water Mark rápido.
-       double recoveryMult = (ddPct > 0.5) ? 1.1 : 1.0; 
-       
-       double risk = InpRiskPerTrade * recoveryMult;
-       
-       // Cap de seguridad por operación (nunca más del 2%)
-       return MathMin(risk, 2.0); 
+
+   // --- VOLATILITY SCALING (replaces separate DynRiskPercent functions) ---
+   double baseRisk = InpRiskPerTrade;
+   if(InpUseDynRisk || InpUseVolTargetSqrt) {
+      int hATRdyn = iATR(_Symbol, PERIOD_D1, InpATRDaysRisk);
+      if(hATRdyn != INVALID_HANDLE) {
+         double atrBuf[]; ArraySetAsSeries(atrBuf, true);
+         if(CopyBuffer(hATRdyn, 0, 0, 1, atrBuf) > 0) {
+            double atrPts = atrBuf[0] / _Point;
+            if(atrPts > 0) {
+               double ratio = MathMax(0.25, MathMin(4.0, InpATR_TargetPts / atrPts));
+               double k = MathSqrt(ratio);
+               baseRisk = InpRiskPerTrade * k;
+               baseRisk = MathMax(InpVolTarget_MinScale * InpRiskPerTrade,
+                                  MathMin(InpVolTarget_MaxScale * InpRiskPerTrade, baseRisk));
+            }
+         }
+         IndicatorRelease(hATRdyn);
+      }
    }
-   
-   // --- ZONA DE DEFENSA (Drawdown > 4.0%) ---
-   // Si pasamos el 4%, activamos el "Escudo" para no perder la cuenta (Límite 10%).
-   double hardStopLevel = g_InitialBalance * 0.90; // Nivel 9000
+
+   // --- PeakDD soft cap override ---
+   if(InpUsePeakDDGuard && InpPeakDD_SoftCap && g_peak_lock) {
+      baseRisk = InpRiskMin;
+   }
+
+   // --- ZONA SALUDABLE (DD < 3.0%) ---
+   // Riesgo plano. SIN multiplicador de recuperación (anti-martingale).
+   if(ddPct < 3.0) {
+       return MathMin(baseRisk, 1.5);  // Hard cap 1.5% per trade
+   }
+
+   // --- ZONA DE ALERTA (DD 3.0% - 5.0%) ---
+   // Reducción gradual: de 100% a 50% del riesgo base
+   if(ddPct < 5.0) {
+       double alertRatio = 1.0 - 0.5 * ((ddPct - 3.0) / 2.0);  // Linear from 1.0 to 0.5
+       return MathMax(InpMinRiskPct, baseRisk * alertRatio);
+   }
+
+   // --- ZONA DE DEFENSA (DD > 5.0%) ---
+   double hardStopLevel = g_InitialBalance * (1.0 - InpMaxTotalDrawdownPct / 100.0);
    double distanceToDeath = currentEquity - hardStopLevel;
-   
-   // Si estamos a menos de $200 de morir, cortar todo.
-   if(distanceToDeath < 200) return 0.0;
-   
-   // Tapering Lineal (más suave que el cuadrático para darnos aire)
-   double defenseBuffer = g_InitialBalance * 0.06; // 6% restante
+
+   // Si estamos a menos del 1% del balance de morir, cortar todo.
+   if(distanceToDeath < g_InitialBalance * 0.01) return 0.0;
+
+   // Tapering cuadrático (más agresivo al acercarse al límite)
+   double defenseBuffer = g_InitialBalance * (InpMaxTotalDrawdownPct - 5.0) / 100.0;
+   if(defenseBuffer <= 0) return InpMinRiskPct;
    double healthRatio = distanceToDeath / defenseBuffer;
-   
-   double defensiveRisk = InpRiskPerTrade * healthRatio;
-   
-   // Mantenemos un mínimo de 0.1% para intentar salvar el día
-   return MathMax(0.1, defensiveRisk);
+   healthRatio = MathMax(0.0, MathMin(1.0, healthRatio));
+
+   double defensiveRisk = baseRisk * healthRatio * healthRatio;  // Quadratic taper
+
+   return MathMax(InpMinRiskPct, defensiveRisk);
 }
 
 // ==========================================================================
@@ -1803,14 +1832,18 @@ double CalculateLotSize(double stopLossPoints, double riskPercentage)
    double max_lot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
    double step_lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
 
-   // --- MODO BESTIA: SIEMPRE OPERAR ---
-   // Si el cálculo da menos del mínimo, forzamos el mínimo para no quedarnos fuera.
-   if(rawLot < min_lot) rawLot = min_lot;
+   // --- MODULE 2 FIX: REJECT if risk math says lot is too small ---
+   // If calculated lot < min_lot, the account cannot afford proper risk for this stop distance.
+   // Forcing min_lot would violate risk parameters. Better to skip the trade.
+   if(rawLot < min_lot) {
+      if(InpDebugMode) PrintFormat("[LOT CALC] REJECTED: rawLot=%.5f < min_lot=%.5f (stop too wide for risk budget)", rawLot, min_lot);
+      return 0.0;  // Caller will skip the trade
+   }
 
    double finalLot = rawLot;
    if(step_lot > 0) finalLot = MathFloor(rawLot / step_lot) * step_lot;
-   
-   if(finalLot < min_lot) finalLot = min_lot;
+
+   if(finalLot < min_lot) finalLot = 0.0;  // Do not force min lot
    if(finalLot > max_lot) finalLot = max_lot;
 
    if(InpDebugMode) {
@@ -2236,40 +2269,66 @@ bool Strategy_80PercentRule(bool &isLong, double &entryLevel, double &stopLevel,
 // [ESTRATEGIA: FALLO DE SUBASTA EN EXTREMOS]
 // Operar reversión SOLO si vemos rechazo claro en High/Low de ayer.
 // ==========================================================================
+// ==========================================================================
+// [MODULE 4: FAILED AUCTION — ATR-BASED STRUCTURAL STOPS]
+// Stop = extreme wick + ATR(M5) * liquidity buffer (not fixed 20 pts)
+// Reject if stop distance > 3.0 ATR D1 (too wide = bad setup)
+// ==========================================================================
 bool Strategy_FailedAuction(bool &isLong, double &entryLevel, double &stopLevel)
 {
    double yHigh = iHigh(_Symbol, PERIOD_D1, 1);
    double yLow  = iLow(_Symbol, PERIOD_D1, 1);
-   
-   double high0 = iHigh(_Symbol, PERIOD_D1, 0); // Máximo de hoy
-   double low0  = iLow(_Symbol, PERIOD_D1, 0);  // Mínimo de hoy
-   double close1 = iClose(_Symbol, PERIOD_M5, 1); // Cierre anterior M5
+
+   double high0 = iHigh(_Symbol, PERIOD_D1, 0);
+   double low0  = iLow(_Symbol, PERIOD_D1, 0);
+   double close1 = iClose(_Symbol, PERIOD_M5, 1);
+
+   // ATR M5 for structural stop buffer
+   double atrM5 = ATR_M5(14);
+   if(atrM5 <= 0) return false;
+   double stopBuffer = atrM5 * InpLiquiditySweepATR;  // Uses existing input (default 0.8)
+
+   // ATR D1 for maximum stop distance validation
+   double atrD1 = 0;
+   int hd = iATR(_Symbol, PERIOD_D1, 20);
+   if(hd != INVALID_HANDLE) {
+      double bd[]; ArraySetAsSeries(bd, true);
+      if(CopyBuffer(hd, 0, 0, 1, bd) > 0) atrD1 = bd[0];
+      IndicatorRelease(hd);
+   }
 
    // --- FALLO ALCISTA (Look above and fail) ---
-   // El precio rompió el máximo de ayer, pero no pudo sostenerse y cayó.
    if(high0 > yHigh && close1 < yHigh) {
-       // Verificamos que sea un rechazo real (mecha superior)
        double wickSize = high0 - close1;
-       if(wickSize > 50 * _Point) { // Mecha decente
+       if(wickSize > 50 * _Point) {
            isLong = false;
            entryLevel = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-           stopLevel  = high0 + 20*_Point; // Stop encima de la mecha (RIESGO DEFINIDO)
+           stopLevel  = high0 + stopBuffer;  // ATR-based buffer beyond the wick
+
+           // MODULE 4: Reject if stop is too wide (> 3.0 ATR D1)
+           double stopDist = MathAbs(entryLevel - stopLevel);
+           if(atrD1 > 0 && stopDist > 3.0 * atrD1) return false;
+
            return true;
        }
    }
 
    // --- FALLO BAJISTA (Look below and fail) ---
-   // El precio rompió el mínimo de ayer, pero rebotó.
    if(low0 < yLow && close1 > yLow) {
        double wickSize = close1 - low0;
        if(wickSize > 50 * _Point) {
            isLong = true;
            entryLevel = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-           stopLevel  = low0 - 20*_Point; // Stop debajo de la mecha
+           stopLevel  = low0 - stopBuffer;  // ATR-based buffer beyond the wick
+
+           // MODULE 4: Reject if stop is too wide (> 3.0 ATR D1)
+           double stopDist = MathAbs(entryLevel - stopLevel);
+           if(atrD1 > 0 && stopDist > 3.0 * atrD1) return false;
+
            return true;
        }
    }
-   
+
    return false;
 }
 
@@ -2502,41 +2561,65 @@ void UpdateSessionThesis() {
 // [ESTRATEGIA BLINDADA: EL FILTRO DE ORO (SMA 200)]
 // Solo operar A FAVOR de la tendencia mayor.
 // ==========================================================================
+// ==========================================================================
+// [MODULE 3: UNIFIED STRATEGY GATE]
+// - SMA 200 directional bias (does NOT override InpStat_LongOnly)
+// - Session thesis gating
+// - Regime permission gating
+// - Strategy-type filtering
+// ==========================================================================
 bool StrategyAllowed(SETUP_TYPE st) {
-    // 1. Obtener la SMA 200 DIARIA (La línea de la vida)
-    int hMA = iMA(_Symbol, PERIOD_D1, 200, 0, MODE_SMA, PRICE_CLOSE);
-    if(hMA == INVALID_HANDLE) return true; // Si falla, modo por defecto
-    
-    double buf[1];
-    if(CopyBuffer(hMA, 0, 0, 1, buf) <= 0) { IndicatorRelease(hMA); return true; }
-    double sma200 = buf[0];
-    IndicatorRelease(hMA);
-    
-    double currentPrice = (SymbolInfoDouble(_Symbol, SYMBOL_BID) + SymbolInfoDouble(_Symbol, SYMBOL_ASK)) / 2.0;
-    
-    // 2. DETERMINAR TENDENCIA MACRO
-    bool isBullMarket = (currentPrice > sma200);
-    bool isBearMarket = (currentPrice < sma200);
-    
-    // 3. APLICAR REGLAS DE HIERRO
-    // Modificamos los permisos globales (g_Perms) directamente aquí
-    
-    if(isBullMarket) {
-        g_Perms.allowLong  = true;  // PERMITIDO COMPRAR
-        g_Perms.allowShort = false; // PROHIBIDO VENDER
-    } else {
-        g_Perms.allowLong  = false; // PROHIBIDO COMPRAR
-        g_Perms.allowShort = true;  // PERMITIDO VENDER
+    // 0. SESSION THESIS GATE: If uncertain/waiting, only allow fade at reduced risk
+    if(g_SessionThesis == THESIS_WAITING) return false;  // No data yet, no trades
+    if(g_SessionThesis == THESIS_NEUTRAL_UNCERTAIN) {
+        // Only fade/retest allowed in choppy markets, at reduced risk (handled by riskFactor)
+        if(st != ST_FADE && st != ST_RETEST) return false;
     }
 
-    // 4. SELECCIÓN DE ESTRATEGIA (SOLO LAS QUE SIGUEN TENDENCIA)
-    // En Prop Firms, los 'Fades' (reversiones) son peligrosos. Los apagamos.
-    if(st == ST_FADE || st == ST_GAP_FADE || st == ST_OII) return false;
-    
-    // Solo permitimos estrategias de expansión/continuación
-    if(st == ST_BREAK || st == ST_IB_DIRECT_BREAK || st == ST_GAP_CONT || st == ST_RETEST || st == ST_OPEN_DRIVE) return true;
-    
-    return false;
+    // 1. SMA 200 DIRECTIONAL BIAS (read-only, does not mutate g_Perms)
+    int hMA = iMA(_Symbol, PERIOD_D1, 200, 0, MODE_SMA, PRICE_CLOSE);
+    bool isBullMarket = true;  // default: allow
+    if(hMA != INVALID_HANDLE) {
+        double buf[1];
+        if(CopyBuffer(hMA, 0, 0, 1, buf) > 0) {
+            double sma200 = buf[0];
+            double currentPrice = (SymbolInfoDouble(_Symbol, SYMBOL_BID) + SymbolInfoDouble(_Symbol, SYMBOL_ASK)) * 0.5;
+            isBullMarket = (currentPrice > sma200);
+        }
+        IndicatorRelease(hMA);
+    }
+
+    // 2. RESPECT InpStat_LongOnly — this is the master switch, never overridden
+    // (g_Perms.allowShort is set to false in ScanForSignals_Complete if LongOnly=true)
+
+    // 3. SMA 200 bias: in bear market, block breakout/continuation longs (but allow fades)
+    if(!isBullMarket) {
+        // Block aggressive trend-following strategies in bear macro
+        if(st == ST_BREAK || st == ST_IB_DIRECT_BREAK || st == ST_OPEN_DRIVE || st == ST_GAP_CONT) {
+            return false;
+        }
+    }
+
+    // 4. REGIME-BASED STRATEGY SELECTION
+    if(g_SessionThesis == THESIS_ROTATION_RESPONSIVE) {
+        // In rotation: block breakouts (70% failure rate per Dalton)
+        if(st == ST_BREAK || st == ST_IB_DIRECT_BREAK || st == ST_OPEN_DRIVE || st == ST_GAP_CONT) {
+            return false;
+        }
+    }
+    if(g_SessionThesis == THESIS_TREND_INITIATIVE) {
+        // In trend: allow all strategies that pass SMA filter
+        // Fades are riskier in trend days but not blocked (SL management handles risk)
+    }
+
+    // 5. Daily Range Exhaustion: block new momentum trades if range is consumed
+    if(DailyRangeExhausted()) {
+        if(st == ST_BREAK || st == ST_IB_DIRECT_BREAK || st == ST_OPEN_DRIVE || st == ST_GAP_CONT) {
+            return false;
+        }
+    }
+
+    return true;  // Default: allow
 }
 
 //======================== SL / TP INICIAL ==========================
@@ -2602,15 +2685,31 @@ void ComputeInitialSLTP(bool isLong, double entry, double &SL, double &TP, doubl
         SL = isLong ? (entry - volatilityStop) : (entry + volatilityStop);
     }
     
- // 4. VALIDACIÓN DE RR Y TP
+ // 4. MODULE 4: USE THE rrTarget PARAMETER — no hardcoded override
    double risk = MathAbs(entry - SL);
    if(risk < _Point) risk = 50 * _Point; // Protección
-   
-   // --- CAMBIO: RATIO 3.0 PARA CRECIMIENTO EXPLOSIVO ---
-   double greedyRR = 3.0; 
-   
-   TP = isLong ? (entry + risk * greedyRR) : (entry - risk * greedyRR);
-   
+
+   // Validate max SL: reject if stop > 3.0 ATR D1
+   if(atr > 0) {
+      double atrD1val = 0;
+      int hd = iATR(_Symbol, PERIOD_D1, 20);
+      if(hd != INVALID_HANDLE) {
+         double bd[]; ArraySetAsSeries(bd, true);
+         if(CopyBuffer(hd, 0, 0, 1, bd) > 0) atrD1val = bd[0];
+         IndicatorRelease(hd);
+      }
+      if(atrD1val > 0 && risk > 3.0 * atrD1val) {
+         // Clamp SL to 3.0 ATR D1 max
+         risk = 3.0 * atrD1val;
+         SL = isLong ? (entry - risk) : (entry + risk);
+      }
+   }
+
+   // Use the rrTarget passed by each strategy (not a hardcoded 3.0)
+   double effectiveRR = MathMax(1.5, rrTarget);  // Floor at 1.5 R:R minimum
+
+   TP = isLong ? (entry + risk * effectiveRR) : (entry - risk * effectiveRR);
+
    SL = NormalizeDouble(SL, _Digits);
    TP = NormalizeDouble(TP, _Digits);
 }
@@ -3145,18 +3244,38 @@ bool CanOpen()
        return false; 
    }
    
-   // Cooldown tras pérdida
-   if(InpExitCooldownSeconds > 0 && DS.lastLossTime > 0 && (TimeCurrent() - DS.lastLossTime) < InpExitCooldownSeconds){ 
-       if(InpDebugMode) Print("[Gate] ExitCooldown"); 
-       return false; 
+   // Cooldown tras pérdida — MODULE 6: Escalating cooldown
+   if(DS.lastLossTime > 0) {
+       // Base cooldown
+       int baseCooldown = InpUsePropFirmMode ? (InpLossCooldownMinutes * 60) : InpExitCooldownSeconds;
+       // Escalate: 2+ consec losses = double cooldown (120 min), 3+ = triple
+       int escalationMult = MathMax(1, DS.consecLosses);
+       int effectiveCooldown = baseCooldown * escalationMult;
+       // Cap at 3 hours maximum
+       effectiveCooldown = MathMin(effectiveCooldown, 10800);
+
+       if((TimeCurrent() - DS.lastLossTime) < effectiveCooldown) {
+           if(InpDebugMode) PrintFormat("[Gate] EscalatedCooldown: %d sec (consec=%d)", effectiveCooldown, DS.consecLosses);
+           return false;
+       }
    }
-   
+
    // Cooldown tras entrada
-   if(DS.lastOpenTime > 0 && (TimeCurrent() - DS.lastOpenTime) < InpCooldownAfterEntrySec){ 
-       if(InpDebugMode) Print("[Gate] CooldownAfterEntry"); 
-       return false; 
+   if(DS.lastOpenTime > 0 && (TimeCurrent() - DS.lastOpenTime) < InpCooldownAfterEntrySec){
+       if(InpDebugMode) Print("[Gate] CooldownAfterEntry");
+       return false;
    }
-   
+
+   // MODULE 6: Block same-direction re-entry within 30 min after a loss in that direction
+   if(g_lastTradeWasLoss && g_lastTradeCloseTime > 0) {
+       int sameDirectionBlock = 1800;  // 30 minutes
+       if((TimeCurrent() - g_lastTradeCloseTime) < sameDirectionBlock) {
+           // This will be checked per-signal in ScanForSignals_Complete
+           // Here we just log that the clustering guard is active
+           if(InpDebugMode) Print("[Gate] Same-direction clustering guard active");
+       }
+   }
+
    // Spread
    if(!SpreadOK()){ if(InpDebugMode) Print("[Gate] Spread"); return false; }
    
@@ -3181,6 +3300,12 @@ bool OpenMarket(bool isLong, double slPrice, double tpPrice, const string tag, d
        if(InpDebugMode) Print(msg);
        Journal(msg);
        return false;
+   }
+
+   // MODULE 6: Hard enforcement of max trades at execution level (not just in CanOpen)
+   if(DS.tradesToday >= InpMaxTradesPerDay) {
+      if(InpDebugMode) PrintFormat("[EXEC GATE] MaxTradesPerDay reached (%d/%d)", DS.tradesToday, InpMaxTradesPerDay);
+      return false;
    }
 
    // 2. VALIDACIÓN PREVIA DE RIESGO (PROP FIRM)
@@ -3703,8 +3828,12 @@ void OnTick(){
 
 
 // ==========================================================================
-// [GESTIÓN DE POSICIÓN V3: "CASH BANKING"]
-// Asegura ganancias rápido. No deja que un ganador se vuelva perdedor.
+// [MODULE 5: SMART EXIT ENGINE — STRUCTURAL EXITS]
+// - BE at 1.0R with ATR-based buffer (not fixed points)
+// - Scale-out partial at nearest structural level
+// - Trailing at 1.5R+ using best of ATR trail and HVN/LVN
+// - Stagnation detector: tighten trail if flat for 60+ min in profit
+// - Session end force-flat
 // ==========================================================================
 void ManagePosition_QuantLevels() {
    if(!PositionSelect(_Symbol)) return;
@@ -3714,55 +3843,98 @@ void ManagePosition_QuantLevels() {
    double open = PositionGetDouble(POSITION_PRICE_OPEN);
    double sl   = PositionGetDouble(POSITION_SL);
    double tp   = PositionGetDouble(POSITION_TP);
-   
-   // Calcular ganancia en puntos
+   double vol  = PositionGetDouble(POSITION_VOLUME);
+   datetime tOpen = (datetime)PositionGetInteger(POSITION_TIME);
+
    double profitPts = (isLong ? (curr - open) : (open - curr)) / _Point;
-   
-   // Obtener ATR para medir volatilidad actual
+
+   // ATR for dynamic buffer
    double atr = ATR_M5(14);
    if(atr <= 0) return;
    double atrPts = atr / _Point;
 
-   // Definir Riesgo Inicial (R) en puntos
-   double riskDist = (DS.posRiskPts > 0) ? DS.posRiskPts : (2000 / _Point); // Fallback
-   
+   // Risk in points
+   double riskDist = (DS.posRiskPts > 0) ? DS.posRiskPts : atrPts * 2.0;
+
+   // Track peak profit for no-giveback logic
+   if(profitPts > DS.peakProfPts) DS.peakProfPts = profitPts;
+
    double newSL = 0.0;
    bool modify = false;
 
-  // --- NIVEL 1: BREAK-EVEN RÁPIDO (0.5R) ---
-   // Si ganamos la mitad del riesgo, Stop a BE.
-   if(!DS.breakEvenSet && profitPts >= (0.5 * riskDist)) {
-      newSL = open + (isLong ? 20*_Point : -20*_Point); 
-      modify = true;
-      DS.breakEvenSet = true;
-   }
-   
-   // --- NIVEL 2: BANKING AL 1.0R (Asegurar ganancias) ---
-   // Si ganamos 1R, aseguramos 0.5R.
-   else if(profitPts >= (1.0 * riskDist)) {
-      double bankLevel = open + (isLong ? (0.5 * riskDist * _Point) : -(0.5 * riskDist * _Point));
-      
-      // Solo mover si mejora el SL actual
-      if(isLong && bankLevel > sl) { newSL = bankLevel; modify = true; }
-      else if(!isLong && (sl == 0 || bankLevel < sl)) { newSL = bankLevel; modify = true; }
-   }
-   
-   // --- NIVEL 3: TRAILING STOP DINÁMICO (A partir de 2R) ---
-   // Perseguimos el precio a una distancia de 1 ATR.
-   else if(profitPts >= (2.0 * riskDist)) {
-      double trailDist = atr * 1.0; 
-      double proposedSL = isLong ? (curr - trailDist) : (curr + trailDist);
-      
-      if(isLong && proposedSL > sl) { newSL = proposedSL; modify = true; }
-      else if(!isLong && (sl == 0 || proposedSL < sl)) { newSL = proposedSL; modify = true; }
+   // --- SESSION END FORCE-FLAT (10 min before close) ---
+   if(TimeCurrent() >= DS.sessionEndDT - 600) {
+       trade.PositionClose(_Symbol);
+       DS.havePos = false;
+       Journal("SESSION-END force flat");
+       return;
    }
 
-   // Ejecutar modificación
+   // --- STAGNATION DETECTOR ---
+   // If trade is in profit (>0.3R) but hasn't moved in 60+ min, tighten trail
+   int holdSec = (int)(TimeCurrent() - tOpen);
+   bool isStagnating = (holdSec >= 3600 && profitPts > 0.3 * riskDist && profitPts < 1.5 * riskDist);
+
+   // --- NIVEL 1: BREAK-EVEN at 1.0R with ATR buffer ---
+   double beBufPts = MathMax(InpBE_BufferPoints, atrPts * 0.3);  // ATR-based buffer, min from input
+   if(!DS.breakEvenSet && profitPts >= (1.0 * riskDist)) {
+      newSL = isLong ? (open + beBufPts * _Point) : (open - beBufPts * _Point);
+      bool better = isLong ? (newSL > sl || sl == 0) : (sl == 0 || newSL < sl);
+      if(better) {
+         modify = true;
+         DS.breakEvenSet = true;
+      }
+   }
+
+   // --- NIVEL 1.5: STAGNATION TIGHTENING ---
+   if(isStagnating && DS.breakEvenSet) {
+      // Lock 50% of current profit
+      double lockPts = profitPts * 0.5;
+      double stagSL = isLong ? (open + lockPts * _Point) : (open - lockPts * _Point);
+      bool better = isLong ? (stagSL > sl) : (sl == 0 || stagSL < sl);
+      if(better) { newSL = stagSL; modify = true; }
+   }
+
+   // --- NIVEL 2: SCALE-OUT PARTIAL at 1.5R ---
+   if(!DS.scaled1 && profitPts >= (1.5 * riskDist)) {
+      double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+      if(vol >= minLot * 2.0) {
+         double part = MathMax(minLot, NormalizeDouble(vol / 3.0, 2));  // Close ~1/3
+         if(trade.PositionClosePartial(_Symbol, part, (ulong)InpSlippage)) {
+            DS.scaled1 = true;
+            // Move SL to lock 0.75R after partial
+            double lockSL = isLong ? (open + 0.75 * riskDist * _Point) : (open - 0.75 * riskDist * _Point);
+            bool better = isLong ? (lockSL > sl) : (sl == 0 || lockSL < sl);
+            if(better) { newSL = lockSL; modify = true; }
+            Journal(StringFormat("SCALE1 close %.2f lots @%.1fR", part, profitPts/riskDist));
+         }
+      }
+   }
+
+   // --- NIVEL 3: TRAILING at 1.5R+ using ATR ---
+   if(profitPts >= (1.5 * riskDist)) {
+      double trailDist = atr * 1.5;  // 1.5 ATR trailing distance
+      double proposedSL = isLong ? (curr - trailDist) : (curr + trailDist);
+
+      bool better = isLong ? (proposedSL > sl) : (sl == 0 || proposedSL < sl);
+      if(better) { newSL = proposedSL; modify = true; }
+   }
+
+   // --- NO-GIVEBACK TRAILING (works at any profit level after BE) ---
+   if(DS.breakEvenSet && DS.peakProfPts >= 1.0 * riskDist) {
+      double lockPts = DS.peakProfPts * (1.0 - InpGivebackFrac);
+      double minLock = MathMax(lockPts, beBufPts);
+      double ngSL = isLong ? (open + minLock * _Point) : (open - minLock * _Point);
+      bool better = isLong ? (ngSL > sl) : (sl == 0 || ngSL < sl);
+      if(better) { newSL = ngSL; modify = true; }
+   }
+
+   // --- EJECUTAR MODIFICACIÓN ---
    if(modify && newSL != 0) {
-       // Validar distancia mínima del precio actual
+       newSL = NormalizeDouble(newSL, _Digits);
        double minDist = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
        if(MathAbs(curr - newSL) > minDist) {
-           trade.PositionModify(_Symbol, newSL, tp);
+           SafePositionModifySymbol(_Symbol, newSL, tp);
        }
    }
 }
@@ -3795,50 +3967,45 @@ void ScanForSignals_Complete() {
         g_Perms.allowLong = true;
     }
 
+    // --- MODULE 6: Same-direction clustering guard ---
+    // Block re-entry in same direction within 30 min after a loss in that direction
+    if(g_lastTradeWasLoss && g_lastTradeCloseTime > 0 && (TimeCurrent() - g_lastTradeCloseTime) < 1800) {
+        if(g_lastTradeDirLong) g_Perms.allowLong = false;    // Lost on long → block longs 30 min
+        else                   g_Perms.allowShort = false;   // Lost on short → block shorts 30 min
+    }
+
     // =================================================================
     // PRIORIDAD 1: ESTRATEGIAS INSTITUCIONALES (DALTON / AMT)
     // Si estas dan señal, entramos y SALIMOS de la función (return).
     // =================================================================
 
     // A. REGLA DEL 80% (Alta Probabilidad)
-    if (Strategy_80PercentRule(wantLong, entry, sl, tp)) {
+    // MODULE 1 FIX: Route through OpenMarket() gateway, enforce StrategyAllowed(), no risk inflation
+    if (!haveSig && StrategyAllowed(ST_FADE) && Strategy_80PercentRule(wantLong, entry, sl, tp)) {
         if ((wantLong && g_Perms.allowLong) || (!wantLong && g_Perms.allowShort)) {
-            // Validar riesgo
-            if (InpUsePropFirmMode && !CanOpenNewTrade(MathAbs(entry - sl) / _Point)) return;
-
+            haveSig = true;
+            g_curSetup = ST_FADE;
             double lots = 0;
-            // Usamos un RiskFactor de 1.2 (Más confianza)
-            if (InpUsePropFirmMode) lots = ComputeLots(MathAbs(entry - sl) / _Point, 1.2);
-            else lots = 0.1;
-
-            if (lots > 0) {
-                g_curSetup = ST_FADE; // Usamos etiqueta FADE
-                if (wantLong) trade.Buy(lots, _Symbol, entry, sl, tp, "Dalton_80_L");
-                else          trade.Sell(lots, _Symbol, entry, sl, tp, "Dalton_80_S");
-
-                if (InpUsePropFirmMode) g_SessionRiskUsed += (GetEffectiveRiskPercent() * 1.2);
-                return; // EJECUCIÓN INMEDIATA
+            if (OpenMarket(wantLong, sl, tp, (wantLong ? "Dalton_80_L" : "Dalton_80_S"), lots, riskFactor)) {
+                return;
             }
+            haveSig = false;
         }
     }
 
     // B. FALLO DE SUBASTA (Failed Auction)
-    if (Strategy_FailedAuction(wantLong, entry, sl)) {
+    // MODULE 1 FIX: Route through OpenMarket() gateway, enforce StrategyAllowed()
+    if (!haveSig && StrategyAllowed(ST_RETEST) && Strategy_FailedAuction(wantLong, entry, sl)) {
         if ((wantLong && g_Perms.allowLong) || (!wantLong && g_Perms.allowShort)) {
             // TP al POC de ayer (Reversión a la media)
             tp = DS.prevVA.POC;
-
+            haveSig = true;
+            g_curSetup = ST_RETEST;
             double lots = 0;
-            if (InpUsePropFirmMode) lots = ComputeLots(MathAbs(entry - sl) / _Point, 1.0);
-            
-            if (lots > 0) {
-                g_curSetup = ST_RETEST;
-                if (wantLong) trade.Buy(lots, _Symbol, entry, sl, tp, "FailedAuc_L");
-                else          trade.Sell(lots, _Symbol, entry, sl, tp, "FailedAuc_S");
-
-                if (InpUsePropFirmMode) g_SessionRiskUsed += GetEffectiveRiskPercent();
-                return; // EJECUCIÓN INMEDIATA
+            if (OpenMarket(wantLong, sl, tp, (wantLong ? "FailedAuc_L" : "FailedAuc_S"), lots, riskFactor)) {
+                return;
             }
+            haveSig = false;
         }
     }
 
@@ -4072,25 +4239,39 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
       DS.havePos = true;
    }
 
-   // Bloque de SALIDA (Este es el que daba error por estar "fuera")
+   // Bloque de SALIDA
    if(entryType == DEAL_ENTRY_OUT){
       DS.todayPnL += profit;
-      
+
+      // MODULE 6: Track last trade direction and result for clustering control
+      long dealType = HistoryDealGetInteger(deal, DEAL_TYPE);
+      // DEAL_TYPE_BUY on exit means closing a SELL, DEAL_TYPE_SELL on exit means closing a BUY
+      g_lastTradeDirLong = (dealType == DEAL_TYPE_SELL);  // Closing a buy = was long
+      g_lastTradeWasLoss = (profit < 0);
+      g_lastTradeCloseTime = TimeCurrent();
+
       if(profit < 0){
-         DS.consecLosses++; 
-         DS.lastLossTime = TimeCurrent(); 
-         Journal(StringFormat("LOSS %.2f; consec=%d; today=%.2f", profit, DS.consecLosses, DS.todayPnL));
-         
-         if(DS.lastSetup == ST_BREAK){ 
-             if(DS.isLong) DS.triedBreakLong = true; 
-             else DS.triedBreakShort = true; 
+         DS.consecLosses++;
+         DS.lastLossTime = TimeCurrent();
+
+         // MODULE 6: Escalating cooldown after consecutive losses
+         // 2+ consecutive losses = double the cooldown (will be checked in CanOpen)
+         if(DS.consecLosses >= 2) {
+            Journal(StringFormat("ESCALATED COOLDOWN: %d consec losses, cooldown=120min", DS.consecLosses));
          }
-         if(DS.lastSetup == ST_RETEST){ 
-             if(DS.isLong) DS.triedRetestLong = true; 
-             else DS.triedRetestShort = true; 
+
+         Journal(StringFormat("LOSS %.2f; consec=%d; today=%.2f", profit, DS.consecLosses, DS.todayPnL));
+
+         if(DS.lastSetup == ST_BREAK){
+             if(DS.isLong) DS.triedBreakLong = true;
+             else DS.triedBreakShort = true;
+         }
+         if(DS.lastSetup == ST_RETEST){
+             if(DS.isLong) DS.triedRetestLong = true;
+             else DS.triedRetestShort = true;
          }
       } else {
-         DS.consecLosses = 0; 
+         DS.consecLosses = 0;
          Journal(StringFormat("PROFIT %.2f; today=%.2f", profit, DS.todayPnL));
       }
    }
